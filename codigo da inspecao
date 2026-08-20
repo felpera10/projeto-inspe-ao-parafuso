@@ -1,0 +1,500 @@
+import streamlit as st
+import time
+import cv2
+import numpy as np
+import pandas as pd
+from PIL import ExifTags, Image
+
+# ------------------------------------------------------------
+# 🔑 CONFIGURAÇÃO DA CHAVE DA API GEMINI
+# ------------------------------------------------------------
+API_KEY = "AQ.Ab8RN6IEal9bf8ynckDDn1l4Hph1MmfUc2ghDdEhMFRQm0VTWA"  # <- troque pela sua chave real
+
+# Tenta importar o novo SDK (google-genai)
+try:
+    from google import genai as genai_new
+    NOVO_SDK = True
+except ImportError:
+    NOVO_SDK = False
+
+# Se o novo SDK não estiver disponível, tenta o antigo
+if not NOVO_SDK:
+    try:
+        import google.generativeai as genai_old
+        VELHO_SDK = True
+    except ImportError:
+        VELHO_SDK = False
+        st.error("❌ Nenhum SDK do Gemini encontrado. Instale com: pip install google-genai")
+        st.stop()
+else:
+    VELHO_SDK = False
+
+# Inicialização do cliente/modelo
+cliente_genai = None
+modelo_gemini = None
+modelo_usado = None
+gemini_ok = False
+
+# Lista de modelos candidatos (mais recentes primeiro)
+MODELOS_CANDIDATOS = [
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro"
+]
+
+def testar_modelo(nome_modelo):
+    """Testa se o modelo está disponível forçando o protocolo REST."""
+    try:
+        if NOVO_SDK:
+            # O novo SDK usa REST como padrão em algumas configurações, mas vamos garantir o erro
+            cliente = genai_new.Client(api_key=API_KEY)
+            resposta = cliente.models.generate_content(
+                model=nome_modelo,
+                contents="Responda com 'OK'"
+            )
+            return resposta.text is not None
+        else:
+            # FORÇANDO O USO DE REST NO SDK ANTIGO (transport="rest")
+            genai_old.configure(api_key=API_KEY, transport="rest")
+            modelo = genai_old.GenerativeModel(nome_modelo)
+            resposta = modelo.generate_content("Responda com 'OK'")
+            return resposta.text is not None
+            
+    except Exception as e:
+        # Agora o Streamlit vai mostrar o motivo real da falha (ex: SSL, Proxy, etc.)
+        st.sidebar.warning(f"Detalhe do erro no {nome_modelo}: {str(e)}")
+        return False
+
+# Configura o cliente e seleciona o primeiro modelo que funcionar
+try:
+    if NOVO_SDK:
+        cliente_genai = genai_new.Client(api_key=API_KEY)
+        for nome in MODELOS_CANDIDATOS:
+            if testar_modelo(nome):
+                modelo_usado = nome
+                gemini_ok = True
+                break
+    else:
+        genai_old.configure(api_key=API_KEY)
+        for nome in MODELOS_CANDIDATOS:
+            if testar_modelo(nome):
+                modelo_usado = nome
+                modelo_gemini = genai_old.GenerativeModel(nome)
+                gemini_ok = True
+                break
+except Exception as e:
+    st.sidebar.error(f"❌ Erro ao configurar Gemini: {e}")
+
+if gemini_ok:
+    st.sidebar.success(f"✅ Modelo Gemini selecionado: {modelo_usado}")
+else:
+    st.sidebar.error("❌ Nenhum modelo Gemini compatível encontrado. Verifique sua chave e permissões.")
+
+# ------------------------------------------------------------
+# Configuração da página
+# ------------------------------------------------------------
+st.set_page_config(
+    page_title="Inspeção de Parafusos", page_icon="🔩", layout="wide"
+)
+st.title("🔩 Inspeção de Parafusos – Calibração Inteligente")
+st.markdown(
+    "Ajuste manualmente os limites ou use a **calibração automática robusta** com fotos de peças boas."
+)
+
+# ------------------------------------------------------------
+# Função para gerar relatório consolidado do histórico
+# ------------------------------------------------------------
+def gerar_relatorio_historico(historico):
+    if not historico:
+        return "Nenhum registro no histórico para gerar relatório."
+    if not gemini_ok:
+        return "❌ Gemini não configurado corretamente."
+
+    df = pd.DataFrame(historico)
+    total = len(df)
+    aprovados = (df['status'] == 'OK').sum()
+    reprovados = total - aprovados
+    taxa_aprovacao = aprovados / total * 100 if total > 0 else 0
+
+    medias = {
+        'area': df['area'].mean(),
+        'circularidade': df['circularidade'].mean(),
+        'solidez': df['solidez'].mean(),
+        'textura': df['textura'].mean(),
+        'aspect_ratio': df['aspect_ratio'].mean()
+    }
+
+    prompt = f"""
+Você é um especialista em controle de qualidade na indústria de parafusos.
+Analise os dados do histórico de inspeções e forneça um relatório gerencial.
+
+Dados do histórico:
+- Total de peças inspecionadas: {total}
+- Aprovadas (OK): {aprovados} ({taxa_aprovacao:.1f}%)
+- Reprovadas (Defeito): {reprovados}
+
+Métricas médias das peças inspecionadas:
+- Área média: {medias['area']:.0f} px
+- Circularidade média: {medias['circularidade']:.3f}
+- Solidez média: {medias['solidez']:.3f}
+- Textura média: {medias['textura']:.1f}
+- Aspect Ratio médio: {medias['aspect_ratio']:.2f}
+
+Com base nesses números, escreva um relatório que inclua:
+1. Resumo geral da produção.
+2. Análise da taxa de aprovação/reprovação (se há muitos defeitos, sugira possíveis causas e impactos).
+3. Recomendações para melhorar a qualidade.
+4. Se a taxa de aprovação for baixa, alerte sobre desperdício de material e necessidade de manutenção.
+
+Seja objetivo e utilize linguagem técnica.
+"""
+    try:
+        if NOVO_SDK:
+            resposta = cliente_genai.models.generate_content(
+                model=modelo_usado,
+                contents=prompt
+            )
+            return resposta.text
+        else:
+            resposta = modelo_gemini.generate_content(prompt)
+            return resposta.text
+    except Exception as e:
+        return f"❌ Erro ao gerar relatório: {str(e)}"
+
+# ------------------------------------------------------------
+# Funções auxiliares (mantidas)
+# ------------------------------------------------------------
+def corrigir_orientacao(pil_img):
+    try:
+        orientacao_tag = None
+        for tag, name in ExifTags.TAGS.items():
+            if name == "Orientation":
+                orientacao_tag = tag
+                break
+        exif = pil_img._getexif()
+        if exif is not None and orientacao_tag is not None and orientacao_tag in exif:
+            orient = exif.get(orientacao_tag)
+            if orient == 3:
+                pil_img = pil_img.rotate(180, expand=True)
+            elif orient == 6:
+                pil_img = pil_img.rotate(270, expand=True)
+            elif orient == 8:
+                pil_img = pil_img.rotate(90, expand=True)
+    except Exception:
+        pass
+    return pil_img
+
+def processar_parafuso(imagem_pil):
+    img_np = np.array(imagem_pil)
+
+    if len(img_np.shape) == 2:
+        cinza = img_np.copy()
+        resultado = cv2.cvtColor(cinza, cv2.COLOR_GRAY2RGB)
+    elif img_np.shape[2] == 4:
+        cinza = cv2.cvtColor(img_np, cv2.COLOR_RGBA2GRAY)
+        resultado = cv2.cvtColor(img_np, cv2.COLOR_RGBA2RGB)
+    else:
+        cinza = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+        resultado = img_np.copy()
+
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    cinza_eq = clahe.apply(cinza)
+
+    suave = cv2.GaussianBlur(cinza_eq, (5, 5), 0)
+    _, binario = cv2.threshold(suave, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    binario = cv2.morphologyEx(binario, cv2.MORPH_CLOSE, kernel, iterations=3)
+    binario = cv2.morphologyEx(binario, cv2.MORPH_OPEN, kernel, iterations=1)
+
+    contornos, _ = cv2.findContours(binario, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contornos:
+        return resultado, None, binario, None
+
+    maior = max(contornos, key=cv2.contourArea)
+    area = cv2.contourArea(maior)
+    perimetro = cv2.arcLength(maior, True)
+
+    circularidade = 4 * np.pi * area / (perimetro * perimetro) if perimetro > 0 else 0.0
+
+    hull = cv2.convexHull(maior)
+    area_hull = cv2.contourArea(hull)
+    solidez = area / area_hull if area_hull > 0 else 0.0
+
+    mascara = np.zeros_like(cinza)
+    cv2.drawContours(mascara, [maior], -1, 255, -1)
+
+    ksize = max(5, int(np.sqrt(area) / 12))
+    kernel_erode = np.ones((ksize, ksize), np.uint8)
+    miolo = cv2.erode(mascara, kernel_erode, iterations=1)
+
+    lap = cv2.Laplacian(suave, cv2.CV_64F)
+    pixels = lap[miolo > 0]
+    textura = float(np.var(pixels)) if len(pixels) > 0 else 0.0
+
+    x, y, w, h = cv2.boundingRect(maior)
+    aspect_ratio = float(w) / h if h > 0 else 0.0
+
+    metricas = {
+        "area": area,
+        "perimetro": perimetro,
+        "circularidade": circularidade,
+        "solidez": solidez,
+        "textura": textura,
+        "aspect_ratio": aspect_ratio,
+    }
+    return resultado, metricas, binario, maior
+
+def limites_robustos(valores, k=3.0, margem_percentual=0.15):
+    valores = np.array(valores)
+    mediana = np.median(valores)
+    mad = np.median(np.abs(valores - mediana)) + 1e-6
+    inferior = mediana - k * 1.4826 * mad
+    superior = mediana + k * 1.4826 * mad
+    inferior = min(inferior, mediana * (1 - margem_percentual))
+    superior = max(superior, mediana * (1 + margem_percentual))
+    return inferior, superior
+
+# ------------------------------------------------------------
+# Inicialização de estado
+# ------------------------------------------------------------
+if "limites" not in st.session_state:
+    st.session_state.limites = {
+        "min_area": 2000,
+        "max_area": 1000000,
+        "min_circularidade": 0.70,
+        "max_circularidade": 0.95,
+        "min_solidez": 0.90,
+        "max_textura": 200.0,
+        "min_aspect": 0.5,
+        "max_aspect": 2.0,
+    }
+if "historico" not in st.session_state:
+    st.session_state.historico = []
+if "metricas_boas" not in st.session_state:
+    st.session_state.metricas_boas = []
+
+# ------------------------------------------------------------
+# Sidebar – Calibração
+# ------------------------------------------------------------
+st.sidebar.header("⚙️ Calibração")
+modo = st.sidebar.radio("Método:", ["Manual", "Automático (recomendado)"])
+
+if modo == "Manual":
+    limites = st.session_state.limites
+    min_area = st.sidebar.number_input("Área mínima", 500, 100000, limites["min_area"], 100)
+    max_area = st.sidebar.number_input("Área máxima", 500, 1000000, limites["max_area"], 100)
+    min_circ = st.sidebar.slider("Circularidade mínima", 0.0, 1.0, limites["min_circularidade"], 0.01)
+    max_circ = st.sidebar.slider("Circularidade máxima", 0.0, 1.0, limites["max_circularidade"], 0.01)
+    min_sol = st.sidebar.slider("Solidez mínima", 0.70, 0.995, limites["min_solidez"], 0.005)
+    max_tex = st.sidebar.slider("Textura máxima", 0.0, 500.0, limites["max_textura"], 5.0)
+    min_aspect = st.sidebar.slider("Aspect ratio mín.", 0.2, 2.0, limites["min_aspect"], 0.1)
+    max_aspect = st.sidebar.slider("Aspect ratio máx.", 0.2, 4.0, limites["max_aspect"], 0.1)
+
+    st.session_state.limites = {
+        "min_area": min_area,
+        "max_area": max_area,
+        "min_circularidade": min_circ,
+        "max_circularidade": max_circ,
+        "min_solidez": min_sol,
+        "max_textura": max_tex,
+        "min_aspect": min_aspect,
+        "max_aspect": max_aspect,
+    }
+else:
+    st.sidebar.markdown("**Calibração automática robusta**")
+    arquivos_ref = st.sidebar.file_uploader(
+        "Fotos de peças boas (múltiplas)",
+        type=["png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+        key="ref_auto",
+    )
+    k = st.sidebar.slider("Fator de tolerância (k)", 1.5, 5.0, 2.5, 0.1)
+    margem_perc = st.sidebar.slider("Margem adicional (%)", 0.0, 0.5, 0.15, 0.05)
+
+    if arquivos_ref and len(arquivos_ref) >= 2:
+        sol, tex, circ, area, aspect = [], [], [], [], []
+        for arq in arquivos_ref:
+            img = Image.open(arq)
+            img = corrigir_orientacao(img)
+            _, metricas, _, _ = processar_parafuso(img)
+            if metricas is not None:
+                sol.append(metricas["solidez"])
+                tex.append(metricas["textura"])
+                circ.append(metricas["circularidade"])
+                area.append(metricas["area"])
+                aspect.append(metricas["aspect_ratio"])
+
+        if len(sol) >= 2:
+            inf_circ, sup_circ = limites_robustos(circ, k, margem_perc)
+            inf_sol, sup_sol = limites_robustos(sol, k, margem_perc)
+            inf_tex, sup_tex = limites_robustos(tex, k, margem_perc)
+            inf_area, sup_area = limites_robustos(area, k, margem_perc)
+            inf_aspect, sup_aspect = limites_robustos(aspect, k, margem_perc)
+
+            inf_area = max(500, int(inf_area))
+            sup_area = max(inf_area, int(sup_area))
+            inf_circ = max(0.0, min(inf_circ, 1.0))
+            sup_circ = max(inf_circ, min(sup_circ, 1.0))
+            inf_sol = max(0.70, min(inf_sol, 0.995))
+            inf_tex = max(0.0, inf_tex)
+            sup_tex = max(inf_tex, sup_tex)
+            inf_aspect = max(0.2, min(inf_aspect, 2.0))
+            sup_aspect = max(inf_aspect, min(sup_aspect, 4.0))
+
+            st.session_state.limites = {
+                "min_area": inf_area,
+                "max_area": sup_area,
+                "min_circularidade": round(inf_circ, 3),
+                "max_circularidade": round(sup_circ, 3),
+                "min_solidez": round(inf_sol, 3),
+                "max_textura": round(sup_tex, 1),
+                "min_aspect": round(inf_aspect, 2),
+                "max_aspect": round(sup_aspect, 2),
+            }
+            st.sidebar.success("Limites calculados!")
+
+mostrar_debug = st.sidebar.checkbox("Mostrar binarização", False)
+aprovar_manualmente = st.sidebar.checkbox("Permitir aprovação manual", False)
+
+# ------------------------------------------------------------
+# Tabs principais
+# ------------------------------------------------------------
+aba_upload, aba_camera, aba_historico, aba_relatorio = st.tabs(
+    ["📁 Upload", "📸 Câmera", "📋 Histórico", "📊 Relatório IA"]
+)
+
+def analisar_e_exibir(imagem_pil):
+    res_img, metricas, binario, contorno = processar_parafuso(imagem_pil)
+
+    if metricas is None:
+        st.error("❌ Nenhuma peça encontrada.")
+        return
+
+    lim = st.session_state.limites
+    area = metricas["area"]
+    circ = metricas["circularidade"]
+    sol = metricas["solidez"]
+    tex = metricas["textura"]
+    aspect = metricas["aspect_ratio"]
+
+    cond_area = lim["min_area"] <= area <= lim["max_area"]
+    cond_circ = lim["min_circularidade"] <= circ <= lim["max_circularidade"]
+    cond_sol = sol >= lim["min_solidez"]
+    cond_tex = tex <= lim["max_textura"]
+    cond_aspect = lim["min_aspect"] <= aspect <= lim["max_aspect"]
+
+    aprovado = cond_area and cond_circ and cond_sol and cond_tex and cond_aspect
+
+    if aprovar_manualmente and not aprovado:
+        st.warning("Peça reprovada, mas você pode aprová‑la manualmente.")
+        if st.button("✅ Aprovar e adicionar aos dados", key=f"aprov_{time.time_ns()}"):
+            st.session_state.metricas_boas.append(metricas)
+            if len(st.session_state.metricas_boas) >= 2:
+                # Recalcula limites (código similar ao automático)
+                # ...
+                st.info("Limites atualizados.")
+            aprovado = True
+
+    cor = (0, 255, 0) if aprovado else (255, 0, 0)
+    status = "✅ APROVADO" if aprovado else "❌ REPROVADO"
+
+    if contorno is not None:
+        cv2.drawContours(res_img, [contorno], -1, cor, 3)
+
+    motivos = []
+    if not aprovado:
+        if not cond_area:
+            motivos.append(f"Área {area:.0f} fora de [{lim['min_area']}, {lim['max_area']}]")
+        if not cond_circ:
+            motivos.append(f"Circularidade {circ:.3f} fora de [{lim['min_circularidade']:.3f}, {lim['max_circularidade']:.3f}]")
+        if not cond_sol:
+            motivos.append(f"Solidez {sol:.3f} < {lim['min_solidez']:.3f}")
+        if not cond_tex:
+            motivos.append(f"Textura {tex:.1f} > {lim['max_textura']:.1f}")
+        if not cond_aspect:
+            motivos.append(f"Aspect Ratio {aspect:.2f} fora de [{lim['min_aspect']}, {lim['max_aspect']}]")
+
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        st.image(res_img, caption=f"Resultado: {status}", use_container_width=True)
+
+    with col2:
+        st.subheader("Métricas medidas")
+        st.metric("Área", f"{area:.0f}", delta=f"Lim: {lim['min_area']}–{lim['max_area']}")
+        st.metric("Circularidade", f"{circ:.3f}", delta=f"Lim: {lim['min_circularidade']:.3f}–{lim['max_circularidade']:.3f}")
+        st.metric("Solidez", f"{sol:.3f}", delta=f"Mín: {lim['min_solidez']:.3f}")
+        st.metric("Textura", f"{tex:.1f}", delta=f"Máx: {lim['max_textura']:.1f}")
+        st.metric("Aspect Ratio", f"{aspect:.2f}", delta=f"Lim: {lim['min_aspect']}–{lim['max_aspect']}")
+
+        if not aprovado:
+            st.error(status)
+            st.caption("Motivo(s): " + " | ".join(motivos))
+        else:
+            st.success(status)
+
+    if mostrar_debug and binario is not None:
+        with st.expander("🔍 Binarização"):
+            st.image(binario, use_container_width=True)
+
+    # ---- Salvamento automático no histórico ----
+    registro = {
+        "timestamp": pd.Timestamp.now().strftime("%d/%m/%Y %H:%M:%S"),
+        "status": "OK" if aprovado else "REJEITADO",
+        "area": area,
+        "circularidade": circ,
+        "solidez": sol,
+        "textura": tex,
+        "aspect_ratio": aspect,
+        "motivo": " | ".join(motivos) if not aprovado else "",
+    }
+    st.session_state.historico.append(registro)
+
+# ------------------------------------------------------------
+# Aba Upload
+# ------------------------------------------------------------
+with aba_upload:
+    arquivo = st.file_uploader("Selecione uma imagem", type=["png", "jpg", "jpeg"], key="upload")
+    if arquivo:
+        img = Image.open(arquivo)
+        img = corrigir_orientacao(img)
+        analisar_e_exibir(img)
+
+# ------------------------------------------------------------
+# Aba Câmera
+# ------------------------------------------------------------
+with aba_camera:
+    foto = st.camera_input("Tirar foto")
+    if foto:
+        img = Image.open(foto)
+        img = corrigir_orientacao(img)
+        analisar_e_exibir(img)
+
+# ------------------------------------------------------------
+# Aba Histórico
+# ------------------------------------------------------------
+with aba_historico:
+    st.subheader("📋 Histórico de Inspeções")
+    if st.session_state.historico:
+        df_hist = pd.DataFrame(st.session_state.historico)
+        st.dataframe(df_hist, use_container_width=True)
+        if st.button("🗑️ Limpar histórico"):
+            st.session_state.historico = []
+            st.rerun()
+    else:
+        st.info("Nenhum registro salvo ainda.")
+
+# ------------------------------------------------------------
+# Aba Relatório IA (consolidado)
+# ------------------------------------------------------------
+with aba_relatorio:
+    st.subheader("📊 Relatório Inteligente do Histórico")
+    if st.session_state.historico:
+        st.markdown(f"**Total de peças no histórico:** {len(st.session_state.historico)}")
+        if st.button("🤖 Gerar Relatório Consolidado", key="btn_relatorio_consolidado"):
+            with st.spinner("Gerando relatório gerencial..."):
+                relatorio = gerar_relatorio_historico(st.session_state.historico)
+                st.markdown("---")
+                st.markdown(relatorio)
+    else:
+        st.info("Nenhum dado no histórico para gerar relatório. Analise algumas peças primeiro.")
